@@ -1,15 +1,16 @@
-# Pockbot — Telegram Signal Bot
+# Pockbot — Telegram Signal Assistant
 
-Pockbot generates technical-analysis signals and supports a user-confirmed **manual-only approval log**. It does not connect to a Pocket Option account or place broker orders.
+Pockbot currently provides technical analysis and a Telegram manual-approval log. **It does not place Pocket Option orders.** The generic REST adapter is not an official Pocket Option connector.
 
-## Features
-- Telegram commands: `/start`, `/help`, `/status`, `/signal [SYMBOL]`
-- EMA, RSI, and M1-derived M5/M15 analysis
-- Inline approval/cancel buttons for non-WAIT signals
-- Approval records are stored in SQLite, bound to the Telegram user, and expire after 90 seconds
-- No order execution, login automation, session-cookie handling, or broker API calls
+## Current capabilities
+- Telegram: `/start`, `/help`, `/status`, `/signal [SYMBOL]`
+- RSI14, EMA9/20/50/200, MACD, M5/M15 trend and momentum checks
+- Basic support/resistance, volatility/noise checks and candle confirmation
+- Conservative CALL / PUT / WAIT decision; WAIT is used when data/history is insufficient or conditions do not align
+- Approval/cancel buttons stored in SQLite, bound to the Telegram user and expiring after 90 seconds
+- Broker execution is disabled; approval only records intent to trade manually
 
-## Install and run
+## Setup
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -19,10 +20,20 @@ python -m pytest -q
 python bot.py
 ```
 
-Set `TELEGRAM_BOT_TOKEN` in your local `.env`; never commit it. Optional `APPROVAL_DB_PATH` selects the SQLite database path.
+Set `TELEGRAM_BOT_TOKEN` in the local `.env`. Never commit credentials.
 
-## Data modes and important limitations
-`DATA_MODE=mock` is synthetic test data and must not be treated as market quotes.
-`DATA_MODE=live` uses a generic REST adapter only when you configure a separately verified provider. It is not a Pocket Option integration. No verified Pocket Option live feed or official order API is bundled.
+## Market data modes
+- `DATA_MODE=unconfigured` (default): fail closed; no signals are generated.
+- `DATA_MODE=mock`: synthetic test data only. Never use it for trading.
+- `DATA_MODE=live`: generic JSON REST adapter for a provider you independently verified. It expects timestamped OHLC candles and checks chronology, OHLC validity and data freshness. This does **not** make it a Pocket Option feed.
 
-An approval button only records your intention to place a trade manually. It does not place, modify, or close any order. Always verify the live asset, price, expiry, and stake directly in the platform. Trading is risky; signals are not guarantees or financial advice.
+No public developer API or supported order endpoint has been verified for Pocket Option in this project. Do not use unofficial session-cookie, password-scraping, browser-control or reverse-engineered integrations. The broker's agreement reserves the right to cancel or revise trades executed with unauthorized bot software. Confirm the current agreement and your account's regional terms before using any automation.
+
+## OTC warning
+OTC prices are broker-specific. Do not feed external Forex quotes into an OTC symbol or label an unverified provider as Pocket Option OTC. The current repository has no verified Pocket Option OTC feed, so OTC market data must be treated as unavailable.
+
+## Approval semantics
+The Telegram approval button records your manual approval only. It does not execute, modify or close an order. Always verify the symbol, OTC status, live quote, stake and expiry directly in the broker terminal.
+
+## Testing
+Run `python -m pytest -q`. The repository's GitHub Actions CI also runs the tests on pushes and pull requests.
