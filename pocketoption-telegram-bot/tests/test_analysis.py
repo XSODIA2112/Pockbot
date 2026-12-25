@@ -3,11 +3,11 @@ import pytest
 from analysis import ema, rsi, macd, aggregate, analyze
 
 
-def candles(n=300):
+def candles(n=1500, start=0):
     out = []
     for i in range(n):
         c = 1.0 + i * 0.0001 + 0.0002 * math.sin(i / 5)
-        out.append({"timestamp": i * 60, "open": c - 0.00005,
+        out.append({"timestamp": (start + i) * 60, "open": c - 0.00005,
                     "high": c + 0.0001, "low": c - 0.0001, "close": c})
     return out
 
@@ -36,11 +36,24 @@ def test_aggregate():
     assert len(bars) == 2 and bars[0]["timestamp"] == 240
 
 
+def test_aggregate_aligns_to_clock_boundaries():
+    bars = aggregate(candles(10, start=1), 5)
+    assert len(bars) == 1
+    assert bars[0]["timestamp"] == 540
+
+
 def test_aggregate_does_not_bridge_missing_minute():
     rows = candles(10)
     rows[5]["timestamp"] = rows[4]["timestamp"] + 120
     bars = aggregate(rows, 5)
     assert len(bars) == 1
+
+
+def test_analyze_rejects_m1_gap():
+    rows = candles()
+    rows[100]["timestamp"] += 60
+    with pytest.raises(ValueError, match="gap"):
+        analyze(rows)
 
 
 def test_analyze_exposes_full_indicator_set():
