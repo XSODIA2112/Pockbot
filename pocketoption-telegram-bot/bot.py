@@ -1,36 +1,41 @@
 """Telegram signal bot with explicit manual-approval logging; no broker execution."""
 from __future__ import annotations
-import argparse, logging, os
+
+import argparse
+import logging
+import os
+
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler,
                           ContextTypes)
-from market_data import MockMarketData, LiveMarketData
+
+from market_data import (MockMarketData, LiveMarketData,
+                         OTChartsPocketOptionOTC)
 from analysis import analyze
 from approval_store import create_pending, resolve
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+
 def make_provider():
     # Fail closed: never silently start on synthetic prices.
     mode = os.getenv("DATA_MODE", "disabled").lower()
     if mode == "mock":
         if os.getenv("ALLOW_SYNTHETIC_DATA", "").lower() not in {"1", "true", "yes"}:
-            raise ValueError(
-                "Synthetic data is blocked. Set ALLOW_SYNTHETIC_DATA=true only "
-                "for local development/testing; it is never a live market feed."
-            )
+            raise ValueError("Synthetic data is blocked unless explicitly enabled for tests.")
         return MockMarketData()
+    if mode == "otcharts":
+        return OTChartsPocketOptionOTC(os.getenv("OTCHARTS_API_KEY", ""))
     if mode == "live":
-        return LiveMarketData(os.getenv("LIVE_DATA_URL", ""), os.getenv("LIVE_DATA_API_KEY", ""))
+        return LiveMarketData(os.getenv("LIVE_DATA_URL", ""),
+                              os.getenv("LIVE_DATA_API_KEY", ""))
     if mode == "disabled":
-        raise ValueError(
-            "No verified market-data provider is configured. Set DATA_MODE=live "
-            "with a separately verified provider, or explicitly enable mock data "
-            "for development only."
-        )
-    raise ValueError("DATA_MODE must be disabled, mock, or live")
+        raise ValueError("No market-data provider is configured. Set DATA_MODE=otcharts "
+                         "with your OTCharts key, or use mock data for development only.")
+    raise ValueError("DATA_MODE must be disabled, mock, live, or otcharts")
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -38,54 +43,66 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Commands: /signal [SYMBOL], /status, /help"
     )
 
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/signal [SYMBOL] — analyze (default EURUSD)\n/status — bot mode\n"
-        "Confirm records your approval for you to place a trade manually; it does NOT place an order."
+        "/signal [SYMBOL] — analyze OTC pair (default EURUSD_otc)\n"
+        "/status — bot mode\n"
+        "Confirm records your manual approval only; it does NOT place an order."
     )
+
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"Mode: MANUAL APPROVAL ONLY | Data: {os.getenv('DATA_MODE','disabled')} | "
+        f"Mode: MANUAL APPROVAL ONLY | Data: {os.getenv('DATA_MODE', 'disabled')} | "
         "Broker execution: DISABLED"
     )
 
+
 async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    symbol = context.args[0].upper() if context.args else "EURUSD"
+    default_symbol = os.getenv("DEFAULT_SYMBOL", "EURUSD_otc")
+    symbol = context.args[0].upper() if context.args else default_symbol.upper()
     try:
         provider = context.application.bot_data["provider"]
-        candles = provider.get_candles(symbol, 1, 240)
+        candles = provider.get_candles(symbol, 1, 1500)
         result = analyze(candles)
-        text = (
+        message = (
             f"{symbol} — {result['signal']}\n"
-            f"Confidence score: {result['score']}/5\n"
-            f"Trend M15: {result['trend']} | Momentum M5: {result['momentum']}\n"
-            f"RSI M1: {result['rsi']:.1f}\n"
-            f"Price: {float(candles[-1]['close'])}\n"
+            f"Quality score: {result['score']}/5\n"
+            f"Trend: {result['trend']} | M5 momentum: {result['momentum']} | "
+            f"M15: {result['higher_timeframe']}\n"
+            f"RSI14: {result['rsi']:.1f} | MACD histogram: {result['macd_histogram']:.6g}\n"
+            f"EMA9/20/50/200: {result['ema9']:.6g} / {result['ema20']:.6g} / "
+            f"{result['ema50']:.6g} / {result['ema200']:.6g}\n"
+            f"Support: {result['support']:.6g} | Resistance: {result['resistance']:.6g}\n"
+            f"ATR14: {result['atr']:.6g} | Volatility: {result['volatility']}\n"
+            f"Price: {float(candles[-1]['close']):.8g}\n"
             f"Data source: {provider.name}\n"
-            "This is an analysis signal, not a guaranteed outcome. No order has been placed."
+            "Analysis only. No order has been placed."
         )
         if result["signal"] == "WAIT":
-            await update.message.reply_text(text + "\nNo approval buttons for WAIT.")
+            await update.message.reply_text(message + "\nWAIT: no approval button.")
             return
         approval_id = create_pending(
             update.effective_user.id, update.effective_chat.id, symbol,
             result["signal"], float(candles[-1]["close"]), int(result["score"])
         )
         keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("I approve (manual only)", callback_data=f"approve:{approval_id}"),
+            InlineKeyboardButton("Approve manual trade", callback_data=f"approve:{approval_id}"),
             InlineKeyboardButton("Cancel", callback_data=f"cancel:{approval_id}")
         ]])
         await update.message.reply_text(
-            text + "\n\nDo you want to record approval to place this manually in the platform? "
-            "Approval expires in 90 seconds and does not execute a trade.",
+            message + "\n\nRecord manual approval? Expires in 90 seconds; "
+            "this does not execute a trade.",
             reply_markup=keyboard
         )
     except Exception:
         log.exception("Signal generation failed")
         await update.message.reply_text(
-            "Could not generate a signal. Check the configured data provider and application logs."
+            "Could not generate a signal. Check provider access, symbol availability, "
+            "candle history, and application logs."
         )
+
 
 async def approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -94,7 +111,7 @@ async def approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     decision = "approved_manual" if action == "approve" else "cancelled"
     result = resolve(approval_id, query.from_user.id, decision)
     messages = {
-        "approved_manual": "Approval recorded. No trade was placed. If you choose, place it manually in Pocket Option after checking the live price.",
+        "approved_manual": "Manual approval recorded. No trade was placed.",
         "cancelled": "Request cancelled. No trade was placed.",
         "expired": "This approval expired. Request a fresh analysis if needed.",
         "already_resolved": "This request was already resolved.",
@@ -103,6 +120,7 @@ async def approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_reply_markup(reply_markup=None)
     await query.message.reply_text(messages[result])
 
+
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser()
@@ -110,7 +128,8 @@ def main():
     args = parser.parse_args()
     if args.dry_run:
         provider = make_provider()
-        print(analyze(provider.get_candles("EURUSD", 1, 240)))
+        symbol = os.getenv("DEFAULT_SYMBOL", "EURUSD_otc")
+        print(analyze(provider.get_candles(symbol, 1, 1500)))
         return
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     if not token:
@@ -123,6 +142,7 @@ def main():
     app.add_handler(CommandHandler("signal", signal))
     app.add_handler(CallbackQueryHandler(approval_callback, pattern=r"^(approve|cancel):"))
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
