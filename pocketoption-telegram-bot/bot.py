@@ -64,7 +64,7 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     symbol = context.args[0].upper() if context.args else default_symbol.upper()
     try:
         provider = context.application.bot_data["provider"]
-        candles = provider.get_candles(symbol, 1, 240)
+        candles = provider.get_candles(symbol, 1, 1500)
         result = analyze(candles)
         message = (
             f"{symbol} — {result['signal']}\n"
@@ -129,7 +129,7 @@ def main():
     if args.dry_run:
         provider = make_provider()
         symbol = os.getenv("DEFAULT_SYMBOL", "EURUSD_otc")
-        print(analyze(provider.get_candles(symbol, 1, 240)))
+        print(analyze(provider.get_candles(symbol, 1, 1500)))
         return
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     if not token:
