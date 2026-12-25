@@ -13,12 +13,24 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 def make_provider():
-    mode = os.getenv("DATA_MODE", "mock").lower()
+    # Fail closed: never silently start on synthetic prices.
+    mode = os.getenv("DATA_MODE", "disabled").lower()
     if mode == "mock":
+        if os.getenv("ALLOW_SYNTHETIC_DATA", "").lower() not in {"1", "true", "yes"}:
+            raise ValueError(
+                "Synthetic data is blocked. Set ALLOW_SYNTHETIC_DATA=true only "
+                "for local development/testing; it is never a live market feed."
+            )
         return MockMarketData()
     if mode == "live":
         return LiveMarketData(os.getenv("LIVE_DATA_URL", ""), os.getenv("LIVE_DATA_API_KEY", ""))
-    raise ValueError("DATA_MODE must be mock or live")
+    if mode == "disabled":
+        raise ValueError(
+            "No verified market-data provider is configured. Set DATA_MODE=live "
+            "with a separately verified provider, or explicitly enable mock data "
+            "for development only."
+        )
+    raise ValueError("DATA_MODE must be disabled, mock, or live")
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -34,7 +46,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"Mode: MANUAL APPROVAL ONLY | Data: {os.getenv('DATA_MODE','mock')} | "
+        f"Mode: MANUAL APPROVAL ONLY | Data: {os.getenv('DATA_MODE','disabled')} | "
         "Broker execution: DISABLED"
     )
 
@@ -69,9 +81,11 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Approval expires in 90 seconds and does not execute a trade.",
             reply_markup=keyboard
         )
-    except Exception as exc:
+    except Exception:
         log.exception("Signal generation failed")
-        await update.message.reply_text(f"Could not generate signal: {exc}")
+        await update.message.reply_text(
+            "Could not generate a signal. Check the configured data provider and application logs."
+        )
 
 async def approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
