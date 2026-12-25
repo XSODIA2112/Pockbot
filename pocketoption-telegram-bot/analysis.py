@@ -52,26 +52,36 @@ def macd(values: Sequence[float], fast: int = 12, slow: int = 26,
 
 
 def aggregate(candles: list[dict], minutes: int) -> list[dict]:
-    """Aggregate chronological M1 candles into closed N-minute bars."""
+    """Aggregate only complete, correctly aligned N-minute bars."""
     if minutes < 1:
         raise ValueError("minutes must be >= 1")
-    result = []
-    for i in range(0, len(candles) - minutes + 1, minutes):
-        group = candles[i:i + minutes]
-        times = [x.get("timestamp") for x in group]
-        # Do not merge across missing minute bars when timestamps are available.
-        if all(t is not None for t in times):
-            if any(int(times[j]) - int(times[j - 1]) != 60
-                   for j in range(1, len(times))):
-                continue
-        result.append({
-            "open": float(group[0]["open"]),
-            "high": max(float(x["high"]) for x in group),
-            "low": min(float(x["low"]) for x in group),
-            "close": float(group[-1]["close"]),
-            "timestamp": group[-1].get("timestamp"),
-        })
-    return result
+    if not candles:
+        return []
+    if any(row.get("timestamp") is None for row in candles):
+        # Without timestamps, only positional aggregation is possible.
+        groups = [candles[i:i + minutes]
+                  for i in range(0, len(candles) - minutes + 1, minutes)]
+    else:
+        buckets: dict[int, list[dict]] = {}
+        span = minutes * 60
+        for row in candles:
+            timestamp = int(row["timestamp"])
+            buckets.setdefault(timestamp // span, []).append(row)
+        groups = []
+        for bucket in sorted(buckets):
+            group = buckets[bucket]
+            times = [int(row["timestamp"]) for row in group]
+            if (len(group) == minutes
+                    and times == list(range(bucket * span,
+                                            (bucket + 1) * span, 60))):
+                groups.append(group)
+    return [{
+        "open": float(group[0]["open"]),
+        "high": max(float(row["high"]) for row in group),
+        "low": min(float(row["low"]) for row in group),
+        "close": float(group[-1]["close"]),
+        "timestamp": group[-1].get("timestamp"),
+    } for group in groups]
 
 
 def _atr(candles: list[dict], period: int = 14) -> float:
@@ -105,30 +115,34 @@ def analyze(candles: list[dict]) -> dict:
     for candle in candles:
         if any(k not in candle for k in required):
             raise ValueError("Candle is missing OHLC fields")
-        row = {k: float(candle[k]) for k in required}
-        if row["high"] < max(row["open"], row["close"]) or row["low"] > min(row["open"], row["close"]) or row["high"] < row["low"]:
+        row = {key: float(candle[key]) for key in required}
+        if (row["high"] < max(row["open"], row["close"])
+                or row["low"] > min(row["open"], row["close"])
+                or row["high"] < row["low"]):
             raise ValueError("Invalid OHLC candle")
         timestamp = candle.get("timestamp")
         if timestamp is not None and previous_time is not None:
-            if int(timestamp) <= int(previous_time):
-                raise ValueError("Candles must be in chronological order")
+            if int(timestamp) - int(previous_time) != 60:
+                raise ValueError("M1 candle history contains a gap")
         if timestamp is not None:
             previous_time = timestamp
         row["timestamp"] = timestamp
         normalized.append(row)
 
-    closes = [x["close"] for x in normalized]
+    closes = [row["close"] for row in normalized]
     e9, e20 = ema(closes, 9)[-1], ema(closes, 20)[-1]
     e50, e200 = ema(closes, 50)[-1], ema(closes, 200)[-1]
     r = rsi(closes, 14)
     m = macd(closes)
     m5 = aggregate(normalized, 5)
     m15 = aggregate(normalized, 15)
-    if len(m5) < 40 or len(m15) < 14:
-        raise ValueError("Insufficient continuous M5/M15 candles")
+    if len(m5) < 40 or len(m15) < 21:
+        raise ValueError("Need at least 40 complete M5 and 21 complete M15 candles")
+    m5_closes = [row["close"] for row in m5]
+    m15_closes = [row["close"] for row in m15]
     trend = "UP" if e20 > e50 > e200 else "DOWN" if e20 < e50 < e200 else "FLAT"
-    momentum = "UP" if ema([x["close"] for x in m5], 9)[-1] > ema([x["close"] for x in m5], 21)[-1] else "DOWN"
-    htf = "UP" if ema([x["close"] for x in m15], 9)[-1] > ema([x["close"] for x in m15], 21)[-1] else "DOWN"
+    momentum = "UP" if ema(m5_closes, 9)[-1] > ema(m5_closes, 21)[-1] else "DOWN"
+    htf = "UP" if ema(m15_closes, 9)[-1] > ema(m15_closes, 21)[-1] else "DOWN"
     macd_up = m["macd"] > m["signal"] and m["histogram"] > 0
     macd_down = m["macd"] < m["signal"] and m["histogram"] < 0
     direction = "WAIT"
@@ -139,8 +153,14 @@ def analyze(candles: list[dict]) -> dict:
     support, resistance = _levels(normalized)
     atr = _atr(normalized)
     price = closes[-1]
-    volatility = "HIGH" if price and atr / price > 0.002 else "LOW" if price and atr / price < 0.0003 else "NORMAL"
-    score = sum((trend != "FLAT", momentum == htf, (direction == "CALL" and r >= 55) or (direction == "PUT" and r <= 45), macd_up if direction == "CALL" else macd_down if direction == "PUT" else False, direction != "WAIT"))
+    volatility = ("HIGH" if price and atr / price > 0.002 else
+                  "LOW" if price and atr / price < 0.0003 else "NORMAL")
+    score = sum((trend != "FLAT", momentum == htf,
+                 (direction == "CALL" and r >= 55) or
+                 (direction == "PUT" and r <= 45),
+                 macd_up if direction == "CALL" else
+                 macd_down if direction == "PUT" else False,
+                 direction != "WAIT"))
     return {
         "signal": direction, "score": int(score), "trend": trend,
         "momentum": momentum, "higher_timeframe": htf, "rsi": r,
